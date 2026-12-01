@@ -135,6 +135,10 @@ chunk_duration_s = "auto"
 chunk_memory_fraction = 0.5
 chunk_memory_gb = 0.0 # 0 means no explicit GiB cap
 
+# Load one upcoming chunk in a background thread while processing the current
+# chunk. This uses additional memory; auto chunk sizing accounts for it.
+prefetch_chunks = false
+
 
 # ---------------------------------------------------------------- #
 #   Common-mode subtraction and cleaning

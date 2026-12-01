@@ -79,6 +79,28 @@ class LabReaderTests(unittest.TestCase):
         return next(self.reader._iter_h5_lab_chunks(
             [path], 0, self.reader.coord.FYST_SITE))
 
+    def test_prefetch_matches_lab_chunks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "lab.h5"
+            with h5py.File(path, "w") as f:
+                self.write_block(f, "B1D1")
+            cfg = {
+                "data": {"input_dirs": [temp], "file_format": "h5", "format": "lab"},
+                "map": {"site": "fyst"},
+                "pipeline": {"chunk_duration_s": 1.},
+            }
+            baseline = list(self.reader.iter_chunks(cfg))
+            cfg["pipeline"]["prefetch_chunks"] = True
+            prefetched = list(self.reader.iter_chunks(cfg))
+            self.assertEqual(len(baseline), len(prefetched))
+            self.assertGreater(len(baseline), 1)
+            for left, right in zip(baseline, prefetched):
+                self.assertEqual(left.chunk_index, right.chunk_index)
+                np.testing.assert_array_equal(left.signal, right.signal)
+                np.testing.assert_array_equal(left.flags, right.flags)
+                np.testing.assert_array_equal(left.ra_bore, right.ra_bore)
+                np.testing.assert_array_equal(left.dec_bore, right.dec_bore)
+
     def test_pairs_by_name_uses_probe_comb_and_qualifies_detectors(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "lab.h5"

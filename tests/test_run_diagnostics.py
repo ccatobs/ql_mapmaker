@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from dataclasses import replace
@@ -99,6 +100,7 @@ class RunDiagnosticsTests(unittest.TestCase):
             self.assertEqual(metadata["active_cleaning_steps"][1]["parameters"]["sigma"], 100)
             self.assertEqual(metadata["resolved_settings"]["pipeline"]["wnf_exclude_sigma"], 0)
             self.assertEqual(metadata["resolved_settings"]["pipeline"]["sample_step"], 1)
+            self.assertFalse(metadata["resolved_settings"]["pipeline"]["prefetch_chunks"])
             stats = metadata["pass_processing"]["naive + it_0"]
             self.assertEqual(stats["chunk_samples"], [128])
             self.assertEqual(stats["detector_samples"], 256)
@@ -262,6 +264,120 @@ class RunDiagnosticsTests(unittest.TestCase):
                                           compute_nulls=False)
             self.assertEqual(np.sum(result["total_hits"]), n)
 
+    def test_prefetch_matches_hdf5_map_and_sample_selection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "scan.h5"
+            n = 64
+            focalplane = np.zeros(2, dtype=[("name", "S1"), ("quat", "f8", (4,))])
+            focalplane["name"] = [b"a", b"b"]
+            focalplane["quat"] = [0, 0, 0, 1]
+            with h5py.File(path, "w") as data:
+                data["instrument/focalplane"] = focalplane
+                data["detdata/signal"] = np.tile(np.sin(np.arange(n) / 10.), (2, 1))
+                data["detdata/flags"] = np.zeros((2, n), dtype=int)
+                data["shared/times"] = np.arange(n, dtype=float)
+                data["shared/boresight_radec"] = np.full((n, 4), 0.5)
+            cfg = {
+                "data": {"input_dirs": [temp], "file_format": "h5", "format": "simulation"},
+                "map": {"res_arcmin": 30.},
+                "pipeline": {"chunk_duration_s": 16., "sample_step": 2,
+                             "auto_exclude_threshold": 0, "wnf_exclude_sigma": 0,
+                             "weight_cap_factor": 0, "compute_time_null": False,
+                             "compute_detsplit_null": False},
+            }
+            results = []
+            for enabled in (False, True):
+                cfg["pipeline"]["prefetch_chunks"] = enabled
+                chunks = list(self.runner.reader.iter_chunks(cfg))
+                state = self.runner._mapPrep(cfg)
+                result = self.runner._mapPass(cfg, state, common_mode=False,
+                                              compute_nulls=False)
+                results.append((chunks, state, result))
+            baseline, prefetched = results
+            self.assertEqual([c.chunk_index for c in baseline[0]],
+                             [c.chunk_index for c in prefetched[0]])
+            for original, loaded in zip(baseline[0], prefetched[0]):
+                np.testing.assert_array_equal(original.signal, loaded.signal)
+                np.testing.assert_array_equal(original.ra, loaded.ra)
+                np.testing.assert_array_equal(original.flags, loaded.flags)
+            np.testing.assert_array_equal(baseline[1]["ra_edges"], prefetched[1]["ra_edges"])
+            np.testing.assert_array_equal(baseline[2]["combined"], prefetched[2]["combined"])
+            np.testing.assert_array_equal(baseline[2]["total_hits"], prefetched[2]["total_hits"])
+
+    def test_prefetch_is_bounded_and_closes_reader(self):
+        second_started = threading.Event()
+        third_started = threading.Event()
+        closed = threading.Event()
+
+        def source():
+            try:
+                yield 1
+                second_started.set()
+                yield 2
+                third_started.set()
+                yield 3
+            finally:
+                closed.set()
+
+        chunks = self.runner.reader._prefetch_chunks(source())
+        self.assertEqual(next(chunks), 1)
+        self.assertTrue(second_started.wait(2))
+        self.assertFalse(third_started.wait(0.1))
+        chunks.close()
+        self.assertTrue(closed.wait(2))
+
+    def test_prefetch_matches_rechunked_g3_frames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "scan.g3").touch()
+            cfg = {
+                "data": {"input_dirs": [temp], "file_format": "g3", "format": "simulation"},
+                "pipeline": {"chunk_duration_s": 3.},
+            }
+
+            def frames(*args, **kwargs):
+                for start in (0, 4):
+                    values = np.arange(start, start + 4)
+                    yield self.runner.reader.Chunk(
+                        kids=["a"], signal=values[:, None].astype(float),
+                        flags=np.zeros((4, 1), dtype=int),
+                        ra=values[:, None], dec=values[:, None],
+                        ra_bore=values, dec_bore=values, common_mode=None,
+                        t_start=float(start), t_stop=float(start + 4),
+                        sample_rate=1., chunk_index=-1)
+
+            with mock.patch.object(self.runner.reader, "_iter_g3_simulation_chunks", frames):
+                baseline = list(self.runner.reader.iter_chunks(cfg))
+                cfg["pipeline"]["prefetch_chunks"] = True
+                prefetched = list(self.runner.reader.iter_chunks(cfg))
+            self.assertEqual([c.chunk_index for c in baseline], [c.chunk_index for c in prefetched])
+            self.assertGreater(len(baseline), 1)
+            for left, right in zip(baseline, prefetched):
+                np.testing.assert_array_equal(left.signal, right.signal)
+                np.testing.assert_array_equal(left.flags, right.flags)
+
+    def test_prefetch_propagates_reader_errors_and_validates_setting(self):
+        def source():
+            yield 1
+            raise ValueError("read failed")
+
+        chunks = self.runner.reader._prefetch_chunks(source())
+        self.assertEqual(next(chunks), 1)
+        with self.assertRaisesRegex(ValueError, "read failed"):
+            next(chunks)
+        for value in (1, "true", None):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "pipeline.prefetch_chunks must be a boolean"):
+                list(self.runner.reader.iter_chunks({"pipeline": {"prefetch_chunks": value}}))
+
+    def test_auto_chunk_budget_includes_prefetch(self):
+        with mock.patch("psutil.virtual_memory", return_value=types.SimpleNamespace(available=32000)):
+            base = self.runner.reader._auto_chunk_samples(
+                10, 1., {"chunk_memory_fraction": 1.})
+            prefetched = self.runner.reader._auto_chunk_samples(
+                10, 1., {"chunk_memory_fraction": 1., "prefetch_chunks": True})
+        self.assertEqual(base, 12)
+        self.assertEqual(prefetched, 10)
+
     def test_hdf5_reader_records_input_manifest(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "scan.h5"
@@ -342,7 +458,7 @@ class RunDiagnosticsTests(unittest.TestCase):
             root = Path(temp)
             config, _ = self.make_config(root)
             config.write_text(config.read_text().replace(
-                "[pipeline]\n", "[pipeline]\nsample_step = 2\n"), encoding="utf-8")
+                "[pipeline]\n", "[pipeline]\nsample_step = 2\nprefetch_chunks = true\n"), encoding="utf-8")
             with mock.patch.object(sys, "argv", ["run_mapmaker", "--config", str(config)]), \
                  mock.patch.object(self.runner.reader, "_iter_h5_simulation_chunks", self.fake_chunks), \
                  mock.patch.object(self.runner.tod, "cleanTod", wraps=self.runner.tod.cleanTod) as clean:
@@ -350,6 +466,7 @@ class RunDiagnosticsTests(unittest.TestCase):
             run, = (root / "results").iterdir()
             metadata = json.loads((run / "metadata.json").read_text())
             self.assertEqual(metadata["resolved_settings"]["pipeline"]["sample_step"], 2)
+            self.assertTrue(metadata["resolved_settings"]["pipeline"]["prefetch_chunks"])
             self.assertEqual(metadata["sample_rate_hz"], 10.)
             self.assertEqual(metadata["preparation_processing"]["detector_samples"], 192)
             self.assertEqual(metadata["pass_processing"]["naive + it_0"]["detector_samples"], 128)

@@ -41,9 +41,11 @@ import glob
 import logging
 import math
 import pathlib
+import queue
 import re
+import threading
 from collections import deque
-from typing import Iterator, Optional
+from typing import Generator, Iterator, Optional
 
 import numpy as np
 import h5py
@@ -157,8 +159,9 @@ def _auto_chunk_samples(
     if memory_limit_gb > 0:
         target_bytes = min(target_bytes, memory_limit_gb * 1024**3)
 
-    # Account conservatively for input arrays, cleaning temporaries, and binning.
-    bytes_per_sample = n_dets * 256
+    # Reserve 64 extra bytes per detector-sample for the next chunk and its
+    # reader temporaries, in addition to the 256-byte processing estimate.
+    bytes_per_sample = n_dets * (320 if pipeline_cfg.get("prefetch_chunks", False) else 256)
     samples = int(target_bytes // bytes_per_sample)
     if samples < 1:
         raise MemoryError(
@@ -1085,11 +1088,11 @@ def _iter_h5_simulation_chunks(
 
 # ============================================================================ #
 # iter_chunks
-def iter_chunks(cfg: dict, apply_offsets: bool = True) -> Iterator[Chunk]:
+def _iter_chunks(cfg: dict, apply_offsets: bool = True) -> Generator[Chunk, None, None]:
     """
     Discover configured input files and yield pipeline-ready Chunks.
 
-    This is the reader's public entry point. It expands each configured input
+    This expands each configured input
     directory/glob, records discovered and opened paths in ``cfg``, validates
     chunking and sampling options, and routes the inputs to the lab HDF5,
     simulation HDF5, or streamed G3 implementation. It then applies the
@@ -1213,3 +1216,73 @@ def iter_chunks(cfg: dict, apply_offsets: bool = True) -> Iterator[Chunk]:
                 arrays[name] = value[sample_slice] if value is not None else None
             chunk = replace(chunk, **arrays, sample_rate=chunk.sample_rate / sample_step)
         yield chunk
+
+
+def _prefetch_chunks(chunks: Generator[Chunk, None, None]) -> Iterator[Chunk]:
+    """Read at most one chunk ahead, propagating reader errors to the consumer."""
+    ready: queue.Queue[tuple[Optional[Chunk], Optional[BaseException]]] = queue.Queue(maxsize=1)
+    slot = threading.Semaphore(1)
+    stopped = threading.Event()
+    producer_error: Optional[BaseException] = None
+
+    def produce():
+        nonlocal producer_error
+        try:
+            while not stopped.is_set():
+                if not slot.acquire(timeout=0.1):
+                    continue
+                if stopped.is_set():
+                    break
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    break
+                ready.put((chunk, None))
+        except BaseException as exc:
+            producer_error = exc
+        finally:
+            try:
+                chunks.close()
+            except BaseException as exc:
+                if producer_error is None:
+                    producer_error = exc
+                else:
+                    LOGGER.error("Error closing chunk reader", exc_info=exc)
+            if not stopped.is_set():
+                ready.put((None, producer_error))
+
+    worker = threading.Thread(target=produce, name="chunk-prefetch", daemon=True)
+    worker.start()
+    delivered_error = False
+    try:
+        while True:
+            chunk, error = ready.get()
+            if error is not None:
+                delivered_error = True
+                raise error
+            if chunk is None:
+                break
+            slot.release()
+            yield chunk
+    finally:
+        stopped.set()
+        worker.join()
+        if producer_error is not None and not delivered_error:
+            LOGGER.error("Chunk prefetch failed during cleanup", exc_info=producer_error)
+
+
+def iter_chunks(cfg: dict, apply_offsets: bool = True) -> Iterator[Chunk]:
+    """Yield time-ordered input chunks, optionally loading one ahead.
+
+    The data and pipeline settings in ``cfg`` select the input, chunking,
+    time window, and sample stride. ``apply_offsets`` controls simulation
+    detector pointing offsets. Reader errors propagate to the caller.
+    """
+    prefetch = cfg["pipeline"].get("prefetch_chunks", False)
+    if not isinstance(prefetch, bool):
+        raise ValueError("pipeline.prefetch_chunks must be a boolean")
+    chunks = _iter_chunks(cfg, apply_offsets)
+    if prefetch:
+        yield from _prefetch_chunks(chunks)
+    else:
+        yield from chunks

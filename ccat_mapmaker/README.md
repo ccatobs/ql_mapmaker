@@ -249,6 +249,7 @@ All settings live in `config.toml`. The most commonly changed ones:
 | `chunk_duration_s` | `[pipeline]` | Fixed chunk duration in seconds, or `"auto"` to size chunks from available memory |
 | `chunk_memory_fraction` | `[pipeline]` | Fraction of available RAM targeted by auto sizing (default `0.5`) |
 | `chunk_memory_gb` | `[pipeline]` | Optional upper bound for the auto chunk-memory target in GiB (`0` means no explicit cap) |
+| `prefetch_chunks` | `[pipeline]` | Load one upcoming chunk in a background thread (`false` by default) |
 | `cosmic_rays`, `highpass`, `notch` | `[pipeline.*]` | Cleaning blocks to enable, see below |
 | `auto_exclude_threshold` | `[pipeline]` | Exclude detectors with noise > N x median noise (`0` to disable) |
 | `wnf_exclude_sigma` | `[pipeline]` | Exclude detectors by white-noise-floor outlier, on top of `auto_exclude_threshold` (`0` to disable) |
@@ -276,6 +277,13 @@ move cleaning boundaries, which can affect gap filling and spike detection.
 The memory estimate is conservative but not a hard process-memory limit;
 input formats that materialize an entire source frame can exceed the target
 for a large frame.
+
+Set `prefetch_chunks = true` to overlap loading the next chunk with processing.
+This keeps up to one additional chunk in memory. Auto sizing includes an
+allowance for that chunk and its reader temporaries, so enabling prefetch can
+change automatic chunk boundaries and the results described above. For fixed
+chunk durations, ensure enough memory is available for both chunks. Performance
+depends on the input format, storage, and processing workload.
 
 Gap filling is always invoked. The main map passes then invoke each cleaning
 step whose configuration block is present, in the fixed order cosmic rays,

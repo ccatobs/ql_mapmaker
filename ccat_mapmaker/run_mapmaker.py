@@ -170,7 +170,7 @@ def _effectiveSettings(cfg):
     for key, value in {
         "start_offset_s": 0.0, "max_duration_s": None, "sample_step": 1,
         "chunk_duration_s": 1.0, "chunk_memory_fraction": 0.5,
-        "chunk_memory_gb": 0.0, "auto_exclude_threshold": 5.0,
+        "chunk_memory_gb": 0.0, "prefetch_chunks": False, "auto_exclude_threshold": 5.0,
         "wnf_exclude_sigma": 3.0, "weight_cap_factor": 5.0,
         "compute_time_null": True, "compute_detsplit_null": True,
         "exclude_detectors": [], "exclude_detector_indices": [],

@@ -242,6 +242,17 @@ save_psd = true
 
 
 # ---------------------------------------------------------------- #
+# Point-source diagnostic on the final common-mode map
+[point_source]
+# Fit the brightest covered positive source with an elliptical Gaussian.
+enabled = false
+# Radius of the circular fit region, in sky arcminutes.
+fit_radius_arcmin = 3.0
+# Minimum fitted amplitude divided by the fit residual RMS.
+min_snr = 5.0
+
+
+# ---------------------------------------------------------------- #
 # Per-detector diagnostic maps
 [per_detector]
 # When enabled, create one diagnostic map per selected detector. Peak

@@ -89,6 +89,7 @@ class RunDiagnosticsTests(unittest.TestCase):
             self.assertEqual((run / "config.toml").read_bytes(), config.read_bytes())
             self.assertIn("Run completed", (run / "run.log").read_text())
             self.assertEqual(metadata["status"], "completed")
+            self.assertNotIn("point_source", metadata)
             self.assertEqual(metadata["input_files_opened"], [str((source / "scan.h5").resolve())])
             self.assertIn("python", metadata["software"])
             self.assertIn("git", metadata["software"])
@@ -114,6 +115,22 @@ class RunDiagnosticsTests(unittest.TestCase):
             self.assertIn("it_1", metadata["pass_processing"])
             self.assertEqual(metadata["null_products"], {})
             self.assertFalse((run / "null.npy").exists())
+
+    def test_point_source_failure_is_reported_without_failing_run(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config, _ = self.make_config(root)
+            with config.open("a", encoding="utf-8") as file:
+                file.write("\n[point_source]\nenabled = true\n")
+            with mock.patch.object(sys, "argv", ["run_mapmaker", "--config", str(config)]), \
+                 mock.patch.object(self.runner.reader, "_iter_h5_simulation_chunks", self.fake_chunks):
+                self.runner.main()
+            run, = (root / "results").iterdir()
+            metadata = json.loads((run / "metadata.json").read_text())
+            self.assertEqual(metadata["status"], "completed")
+            self.assertEqual(metadata["point_source"]["status"], "failed")
+            self.assertTrue(metadata["point_source"]["reason"])
+            self.assertIn("Point-source fit failed", (run / "run.log").read_text())
 
     def test_failed_preparation_retains_config_log_and_status(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -596,7 +613,7 @@ class RunDiagnosticsTests(unittest.TestCase):
                 "dec0_deg = 15.6022855\n"
                 "xlen_deg = 1.5\n"
                 "ylen_deg = 1.5\n"
-                "res_arcmin = 0.5\n"
+                "res_arcmin = 0.25\n"
                 "[pipeline]\n"
                 "chunk_duration_s = 10\n"
                 "sample_step = 10\n"
@@ -611,7 +628,9 @@ class RunDiagnosticsTests(unittest.TestCase):
                 'obs_object = "jupiter_sample"\n'
                 "save_png = false\n"
                 "save_numpy = true\n"
-                "save_psd = false\n",
+                "save_psd = false\n"
+                "[point_source]\n"
+                "enabled = true\n",
                 encoding="utf-8",
             )
 
@@ -646,6 +665,15 @@ class RunDiagnosticsTests(unittest.TestCase):
                     self.assertLess(distance_deg, 1 / 60)
                     self.assertGreater(hits[y, x], 0)
                     self.assertGreater(image[y, x], 10 * np.nanpercentile(np.abs(image), 99))
+            fit = metadata["point_source"]
+            self.assertEqual(fit["status"], "ok", fit)
+            self.assertEqual(fit["map"], "it_1")
+            self.assertLess(np.hypot(
+                (fit["ra_deg"] - 141.9077477) * np.cos(np.deg2rad(15.6022855)),
+                fit["dec_deg"] - 15.6022855), 1 / 60)
+            self.assertGreater(fit["fwhm_minor_arcsec"], 10)
+            self.assertLess(fit["fwhm_major_arcsec"], 120)
+            self.assertGreater(fit["solid_angle_sr"], 0)
 
     def test_toast_jupiter_g3_sample_recovers_source(self):
         if self.spt_patch is not None:

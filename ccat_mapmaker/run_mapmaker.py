@@ -50,6 +50,7 @@ from mapmaker import map
 from mapmaker import coord
 from mapmaker import output
 from mapmaker import reader
+from mapmaker import point_source
 
 LOGGER = logging.getLogger("ccat_mapmaker")
 
@@ -178,6 +179,9 @@ def _effectiveSettings(cfg):
         pipe.setdefault(key, value)
     for key, value in {"save_numpy": True, "save_png": True, "save_psd": True}.items():
         settings["output"].setdefault(key, value)
+    psf = settings.setdefault("point_source", {})
+    for key, value in {"enabled": False, "fit_radius_arcmin": 3.0, "min_snr": 5.0}.items():
+        psf.setdefault(key, value)
     return settings
 
 
@@ -1581,6 +1585,23 @@ def main():
         metadata["map_quality"] = _mapQuality(
             state_3["combined_map"], state_2["hits"],
             state_1["ra_edges"], state_1["dec_edges"])
+        psf_cfg = cfgs.get("point_source", {})
+        if psf_cfg.get("enabled", False):
+            result = point_source.fit_point_source(
+                state_3["combined_map"], state_2["hits"],
+                state_1["ra_edges"], state_1["dec_edges"],
+                radius_arcmin=psf_cfg.get("fit_radius_arcmin", 3.0),
+                min_snr=psf_cfg.get("min_snr", 5.0))
+            result["map"] = state_3["cm_maps"][-1][0]
+            metadata["point_source"] = result
+            if result["status"] == "ok":
+                LOGGER.info("Point-source fit: %s", result)
+                print(f" | Point-source FWHM: {result['fwhm_major_arcsec']:.2f} x "
+                      f"{result['fwhm_minor_arcsec']:.2f} arcsec; "
+                      f"solid angle: {result['solid_angle_sr']:.6g} sr")
+            else:
+                LOGGER.warning("Point-source fit failed: %s", result["reason"])
+                print(f" | Point-source fit failed: {result['reason']}")
         metadata["stage_times_s"]["save_outputs"] = time.perf_counter() - step_start
         metadata["status"] = "completed"
         save_run_metadata()

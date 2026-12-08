@@ -318,6 +318,41 @@ PSD anomaly detection is not currently connected to the main pipeline.
 
 ## Optional features
 
+### Point-source beam diagnostic
+
+For a planet or other bright, compact positive source, enable:
+
+```toml
+[point_source]
+enabled = true
+fit_radius_arcmin = 3.0
+min_snr = 5.0
+```
+
+The final common-mode map's brightest covered pixel is the candidate. A
+rotated elliptical Gaussian plus a constant background is fitted to covered,
+finite pixels within the circular radius. Choose a radius that contains the
+beam and surrounding background, and use pixels small enough to resolve it.
+The map must extend beyond the fit window. This is a local flat-sky fit:
+RA offsets are scaled by cos(dec), and all pixels have equal fit weight.
+
+The `point_source` entry in `metadata.json` reports the map label, fitted
+position, major and minor FWHM in arcseconds, amplitude, background, residual
+RMS, and Gaussian solid angle `2*pi*sigma_major*sigma_minor` in steradians.
+Position angle is in degrees from increasing RA (east) toward increasing Dec
+(north), modulo 180 degrees; it is null for a nearly circular fit. A fit that
+cannot be made or fails the quality checks has `status = "failed"` and a 
+reason; the run continues and logs a warning. `min_snr` is amplitude divided 
+by the RMS fit residual. This simple brightest-peak search may select noise 
+or another source. Inspect the map and residual RMS, especially for extended 
+or crowded fields.
+
+The result describes the processed, pixelized map, not an intrinsic instrument
+beam: it does not deconvolve pixelization, the planet's disk, filtering, or
+pointing errors. The model omits non-Gaussian sidelobes and background
+gradients, and its solid angle is the fitted Gaussian's small-angle integral,
+not an integral of the full observed beam.
+
 ### Boresight comparison
 
 Adds a side-by-side plot comparing the map made with focal plane offsets applied vs. the boresight-only (no offset) map. Useful for verifying that pointing offsets are being applied correctly.

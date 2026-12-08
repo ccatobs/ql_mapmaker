@@ -8,8 +8,9 @@ dependencies:
   - scipy
   - astropy
   - matplotlib
-  - spt3g
   - h5py
   - psutil
   - pip
+  - pip:
+      - spt3g
 

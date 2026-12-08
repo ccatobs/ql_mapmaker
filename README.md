@@ -22,9 +22,13 @@ Set the input data path and format in `ccat_mapmaker/config.toml`, then run:
 python ccat_mapmaker/run_mapmaker.py --config ccat_mapmaker/config.toml
 ```
 
-The application currently requires `spt3g` for every run, including HDF5
-simulation data. To use the included Jupyter notebooks, install JupyterLab
-into the active environment:
+The environment installs `spt3g` from PyPI using pip. It is required for every
+run, including HDF5 simulation data. On platforms without a compatible PyPI
+wheel, installation may require building `spt3g` from source; see its
+[build instructions](https://github.com/CMB-S4/spt3g_software#how-to-build).
+
+To use the included Jupyter notebooks, install JupyterLab into the active
+environment:
 
 ```bash
 conda install -c conda-forge jupyterlab

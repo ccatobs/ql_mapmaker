@@ -23,8 +23,15 @@ Standalone command-line mapmaker for CCAT Prime Cam. Reads `.g3` or `.h5` detect
    ```
 
    This installs Python 3.11 and the mapmaker's runtime dependencies, including
-   `spt3g`. The application imports `spt3g` at startup, so it is required for
-   all runs, including HDF5 simulations.
+   `spt3g` from PyPI using pip. The application imports `spt3g` at startup, so
+   it is required for all runs, including HDF5 simulations. Platforms without a
+   compatible PyPI wheel may need to build `spt3g` from source; see its
+   [build instructions](https://github.com/CMB-S4/spt3g_software#how-to-build).
+
+   Verify the installation with:
+   ```bash
+   python -c "from spt3g import core; print('spt3g OK')"
+   ```
 
 ### Every time you work on this project
 

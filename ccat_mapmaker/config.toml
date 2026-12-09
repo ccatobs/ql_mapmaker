@@ -188,8 +188,14 @@ weight_cap_factor = 5.0
 # compute_time_null creates an even/odd chunk-parity half-difference.
 # compute_detsplit_null creates a balanced random detector-half difference and
 # requires at least two retained detectors. Null products add final-pass work.
-compute_time_null     = true
-compute_detsplit_null = true
+compute_time_null     = false
+compute_detsplit_null = false
+
+# Optional additional time-region null: two lists of non-overlapping
+# [start, stop) intervals in seconds from the first input sample, before
+# start_offset_s. Unselected times do not contribute to this null. Both halves
+# must select samples. This does not independently reconstruct the two halves.
+#time_region_null = [[[0.0, 30.0], [60.0, 90.0]], [[30.0, 60.0], [90.0, 120.0]]]
 
 
 # ---------------------------------------------------------------- #

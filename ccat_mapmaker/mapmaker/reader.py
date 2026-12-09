@@ -93,6 +93,8 @@ class Chunk:
     flags:        np.ndarray          # (n_samps, n_dets) int bitmask; 0 = good
     boresight_q:  Optional[np.ndarray] = None  # (n_samps, 4) scipy (x,y,z,w); for pointing reconstruction
     det_dirs:     Optional[dict] = None  # {name: (3,) array}; offset directions, for on-demand offset application
+    sample_times: Optional[np.ndarray] = None  # Unix seconds for each sample
+    observation_start: Optional[float] = None  # first input sample, before time selection
 
 
 # ── Frame buffering (shared by streamed g3 formats) ─────────────────────────
@@ -224,6 +226,7 @@ def _rechunk(
             "dec_bore": [],
             "boresight_q": [],
             "flags": [],
+            "sample_times": [],
         }
         remaining = n_samples
         while remaining:
@@ -232,6 +235,8 @@ def _rechunk(
             end = pending_offset + take
             for name in parts:
                 arr = getattr(frame, name)
+                if name == "sample_times" and arr is None:
+                    arr = frame.t_start + np.arange(frame.signal.shape[0]) / frame.sample_rate
                 if arr is not None:
                     parts[name].append(arr[pending_offset:end])
             pending_offset = end
@@ -276,6 +281,7 @@ def _rechunk(
                 det_dirs=frame.det_dirs,
                 t_start=frame.t_start, t_stop=frame.t_stop, flags=frame.flags,
                 sample_rate=frame.sample_rate, chunk_index=chunk_index,
+                sample_times=frame.sample_times,
             )
             chunk_index += 1
             continue
@@ -298,6 +304,7 @@ def _rechunk(
                 det_dirs=det_dirs,
                 t_start=t_start, t_stop=t_stop, flags=arrays["flags"],
                 sample_rate=sample_rate, chunk_index=chunk_index,
+                sample_times=arrays["sample_times"],
             )
             chunk_index += 1
             t_start = t_stop
@@ -315,6 +322,7 @@ def _rechunk(
             det_dirs=det_dirs,
             t_start=t_start, t_stop=t_stop, flags=arrays["flags"],
             sample_rate=sample_rate, chunk_index=chunk_index,
+            sample_times=arrays["sample_times"],
         )
 
 
@@ -755,7 +763,7 @@ def _iter_h5_lab_chunks(
                     ra=None, dec=None, ra_bore=ra, dec_bore=dec,
                     boresight_q=None, det_dirs=None, t_start=t_start, t_stop=t_stop,
                     sample_rate=sample_rate, flags=np.concatenate(flags, axis=1),
-                    chunk_index=chunk_index)
+                    chunk_index=chunk_index, sample_times=unix_times)
                 chunk_index += 1
             last_stop = origin + int(round((n_samples - 1) * cadence))
 
@@ -903,6 +911,7 @@ def _g3_simulation_scan_to_chunk(frame, det_names, det_dirs, sample_rate_ref, ap
         t_start=t_start, t_stop=t_stop,
         sample_rate=sample_rate_ref[0], flags=np.zeros((n_samps, n_dets), dtype=int),  # TODO: real flagging once available
         chunk_index=-1,  # assigned by _rechunk
+        sample_times=t_start + np.arange(n_samps) * ((t_stop - t_start) / n_samps),
     )
 
 
@@ -1075,6 +1084,7 @@ def _iter_h5_simulation_chunks(
                     t_start=times[start], t_stop=times[stop - 1],
                     sample_rate=sample_rate, flags=flg,
                     chunk_index=chunk_index,
+                    sample_times=times[start:stop],
                 )
                 chunk_index += 1
 
@@ -1193,7 +1203,8 @@ def _iter_chunks(cfg: dict, apply_offsets: bool = True) -> Generator[Chunk, None
     selected_samples = 0
     for chunk in chunked_iter:
         if t_obs_start is None:
-            t_obs_start = chunk.t_start
+            t_obs_start = (float(chunk.sample_times[0])
+                           if chunk.sample_times is not None else chunk.t_start)
         elapsed = chunk.t_stop - t_obs_start
         # Skip chunks entirely before the requested offset. Chunks intersecting
         # the offset are kept whole; sample_step is applied afterwards.
@@ -1211,11 +1222,11 @@ def _iter_chunks(cfg: dict, apply_offsets: bool = True) -> Generator[Chunk, None
             sample_slice = slice(offset, None, sample_step)
             arrays = {}
             for name in ("signal", "flags", "ra", "dec", "ra_bore", "dec_bore",
-                         "boresight_q", "common_mode"):
+                         "boresight_q", "common_mode", "sample_times"):
                 value = getattr(chunk, name)
                 arrays[name] = value[sample_slice] if value is not None else None
             chunk = replace(chunk, **arrays, sample_rate=chunk.sample_rate / sample_step)
-        yield chunk
+        yield replace(chunk, observation_start=t_obs_start)
 
 
 def _prefetch_chunks(chunks: Generator[Chunk, None, None]) -> Iterator[Chunk]:

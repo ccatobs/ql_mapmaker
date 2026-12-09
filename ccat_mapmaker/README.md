@@ -461,8 +461,10 @@ Each run does the following:
 | `noise.npy` / `.png` | Final-pass sample-scatter estimate (`it_0` when there are no iterations); not yet validated as an uncertainty for weighted or correlated samples |
 | `null.npy` / `time_null.png` | Final-pass even/odd chunk-parity half-difference, if `compute_time_null = true` |
 | `detsplit_null.npy` / `.png` | Final-pass balanced random detector-split half-difference, if `compute_detsplit_null = true` |
+| `time_region_null.npy` / `.png` | Final-pass user-selected time-region half-difference, if `time_region_null` is configured |
 | `time_split_weight_0.npy`, `time_split_weight_1.npy` | Final-pass time-split per-pixel weight sums, if enabled |
 | `detector_split_weight_0.npy`, `detector_split_weight_1.npy` | Final-pass detector-split per-pixel weight sums, if enabled |
+| `time_region_split_weight_0.npy`, `time_region_split_weight_1.npy` | Final-pass time-region per-pixel weight sums, if configured |
 | `ra_edges.npy`, `dec_edges.npy` | Pixel grid edges (for loading maps in numpy) |
 | `diagnostics.png` | Peak signal, off-source RMS, convergence, and runtime per pass |
 | `psd.png` | Final-pass matched-detector PSDs: raw input, cleaned before common mode, and after common-mode subtraction |
@@ -500,7 +502,25 @@ least two retained detectors; its assignments and overlap counts are recorded
 in `metadata.json`. The time split depends on chunk boundaries, so auto chunk
 sizing can change it between runs.
 
-Both splits reuse the same common-mode estimate and previous full-sky map;
+For a time-region null, add two lists of intervals to `[pipeline]`, for example:
+
+```toml
+time_region_null = [[[0.0, 30.0], [60.0, 90.0]], [[30.0, 60.0], [90.0, 120.0]]]
+```
+
+Each interval is `[start, stop)` in seconds from the first input sample, before
+`start_offset_s` is applied. All intervals must be finite, non-negative and
+non-overlapping; each half must select at least one sample. Selection is at
+sample boundaries, after the existing overall time window and `sample_step`;
+those settings may exclude requested samples. HDF5 simulation timestamps are
+read per sample; G3 sample times are derived from each frame's timestamps and
+cadence. Selected sample counts (before flagging), intervals, reference time,
+and per-split coverage are saved in `metadata.json`. A warning is logged for
+no finite overlap or if less than half of either split's covered pixels overlap.
+Time intervals are a proxy for scan type; users must choose intervals that
+actually correspond to the intended scans.
+
+All three splits reuse the same common-mode estimate and previous full-sky map;
 they are **not independently processed reconstructions**. Common artifacts can
 cancel, while different coverage and filtering can leave sky residuals. A
 passing null does not prove a map is unbiased, and the half-difference is not

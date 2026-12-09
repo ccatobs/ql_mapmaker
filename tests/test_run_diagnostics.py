@@ -73,7 +73,7 @@ class RunDiagnosticsTests(unittest.TestCase):
                 ra=np.full((n, 3), 10.0), dec=np.full((n, 3), 20.0),
                 ra_bore=np.full(n, 10.0), dec_bore=np.full(n, 20.0),
                 t_start=0.0, t_stop=float(t[-1]), sample_rate=20.0,
-                chunk_index=0, flags=flags,
+                chunk_index=0, flags=flags, sample_times=t,
             )
 
     def test_run_saves_provenance_and_processing_diagnostics(self):
@@ -115,6 +115,7 @@ class RunDiagnosticsTests(unittest.TestCase):
             self.assertIn("it_1", metadata["pass_processing"])
             self.assertEqual(metadata["null_products"], {})
             self.assertFalse((run / "null.npy").exists())
+            self.assertFalse((run / "time_region_null.npy").exists())
 
     def test_point_source_failure_is_reported_without_failing_run(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -352,7 +353,7 @@ class RunDiagnosticsTests(unittest.TestCase):
             }
 
             def frames(*args, **kwargs):
-                for start in (0, 4):
+                for start in (0, 8):
                     values = np.arange(start, start + 4)
                     yield self.runner.reader.Chunk(
                         kids=["a"], signal=values[:, None].astype(float),
@@ -371,6 +372,9 @@ class RunDiagnosticsTests(unittest.TestCase):
             for left, right in zip(baseline, prefetched):
                 np.testing.assert_array_equal(left.signal, right.signal)
                 np.testing.assert_array_equal(left.flags, right.flags)
+            np.testing.assert_array_equal(
+                np.concatenate([chunk.sample_times for chunk in baseline]),
+                [0, 1, 2, 3, 8, 9, 10, 11])
 
     def test_prefetch_propagates_reader_errors_and_validates_setting(self):
         def source():
@@ -405,7 +409,7 @@ class RunDiagnosticsTests(unittest.TestCase):
                 data["instrument/focalplane"] = focalplane
                 data["detdata/signal"] = np.ones((2, 8))
                 data["detdata/flags"] = np.zeros((2, 8), dtype=int)
-                data["shared/times"] = np.arange(8, dtype=float)
+                data["shared/times"] = [100., 100.5, 101., 102.2, 102.7, 103.2, 105., 105.5]
                 data["shared/boresight_radec"] = np.full((8, 4), 0.5)
             cfg = {
                 "data": {"input_dirs": [temp], "file_format": "h5", "format": "simulation"},
@@ -413,8 +417,29 @@ class RunDiagnosticsTests(unittest.TestCase):
             }
             chunks = list(self.runner.reader.iter_chunks(cfg))
             self.assertEqual(sum(chunk.signal.shape[0] for chunk in chunks), 8)
+            np.testing.assert_array_equal(
+                np.concatenate([chunk.sample_times for chunk in chunks]),
+                [100., 100.5, 101., 102.2, 102.7, 103.2, 105., 105.5])
             self.assertEqual(cfg["_input_files_discovered"], [str(path.resolve())])
             self.assertEqual(cfg["_input_files_opened"], [str(path.resolve())])
+            cfg["pipeline"]["sample_step"] = 2
+            chunks = list(self.runner.reader.iter_chunks(cfg))
+            np.testing.assert_array_equal(
+                np.concatenate([chunk.sample_times for chunk in chunks]),
+                [100., 101., 102.7, 105.])
+            self.assertTrue(all(chunk.observation_start == 100. for chunk in chunks))
+            ra, dec = chunks[0].ra[0, 0], chunks[0].dec[0, 0]
+            state = {"nx": 1, "ny": 1, "keep_idx": np.arange(2),
+                     "det_offsets_kept": np.zeros(2), "det_noise": np.ones(2),
+                     "ra_edges": np.array([ra - 1., ra + 1.]),
+                     "dec_edges": np.array([dec - 1., dec + 1.])}
+            cfg["pipeline"].update({
+                "compute_time_null": False, "compute_detsplit_null": False,
+                "time_region_null": [[[.4, 1.1]], [[2., 5.1]]],
+            })
+            result = self.runner._mapPass(cfg, state, common_mode=False)
+            self.assertEqual(result["region_sample_counts"], [1, 2])
+            np.testing.assert_allclose(result["region_null_map"], [[0.]])
 
     def test_sample_step_tracks_phase_and_aligns_chunk_arrays(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -434,7 +459,8 @@ class RunDiagnosticsTests(unittest.TestCase):
                         ra_bore=values, dec_bore=values,
                         boresight_q=np.tile(values[:, None], (1, 4)),
                         common_mode=values, t_start=float(start),
-                        t_stop=float(start + length), sample_rate=12., chunk_index=index)
+                        t_stop=float(start + length), sample_rate=12., chunk_index=index,
+                        sample_times=start + np.arange(length) / 12)
                     start += length
 
             with mock.patch.object(self.runner.reader, "_iter_h5_simulation_chunks", chunks):
@@ -447,12 +473,19 @@ class RunDiagnosticsTests(unittest.TestCase):
                 np.testing.assert_array_equal(actual, expected)
             np.testing.assert_array_equal(
                 np.concatenate([chunk.boresight_q[:, 0] for chunk in result]), expected)
+            expected_times = np.concatenate([
+                np.arange(5) / 12, 5 + np.arange(1) / 12,
+                6 + np.arange(1) / 12, 7 + np.arange(7) / 12])[::3]
+            np.testing.assert_allclose(
+                np.concatenate([chunk.sample_times for chunk in result]), expected_times)
+            self.assertTrue(all(chunk.observation_start == 0 for chunk in result))
 
             cfg["pipeline"]["start_offset_s"] = 5
             with mock.patch.object(self.runner.reader, "_iter_h5_simulation_chunks", chunks):
                 result = list(self.runner.reader.iter_chunks(cfg))
             np.testing.assert_array_equal(
                 np.concatenate([chunk.signal[:, 0] for chunk in result]), [5, 8, 11])
+            self.assertTrue(all(chunk.observation_start == 0 for chunk in result))
 
             for invalid in (0, -1, 1.5, True, "2"):
                 cfg["pipeline"]["sample_step"] = invalid
@@ -842,6 +875,113 @@ class RunDiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least two retained detectors"):
             self.runner._mapPass(cfg, state)
 
+    def test_time_region_null_sample_boundaries_and_weights(self):
+        state = {"nx": 1, "ny": 1, "keep_idx": np.arange(2),
+                 "det_offsets_kept": np.zeros(2), "det_noise": np.ones(2),
+                 "ra_edges": np.array([0., 1.]), "dec_edges": np.array([0., 1.])}
+        regions = [[[1., 3.], [6., 7.]], [[3., 5.], [7., 8.]]]
+        cfg = {"pipeline": {"compute_time_null": False, "compute_detsplit_null": False,
+                            "time_region_null": regions}}
+
+        def chunks(lengths):
+            start = 0
+            for index, length in enumerate(lengths):
+                samples = np.arange(start, start + length)
+                signal = np.column_stack((samples, samples + 2)).astype(float)
+                yield self.runner.reader.Chunk(
+                    kids=["a", "b"], signal=signal, common_mode=None,
+                    ra=np.full((length, 2), .5), dec=np.full((length, 2), .5),
+                    ra_bore=np.full(length, .5), dec_bore=np.full(length, .5),
+                    t_start=100. + start, t_stop=100. + start + length,
+                    sample_rate=1., chunk_index=index, flags=np.zeros((length, 2), dtype=int),
+                    sample_times=100. + samples, observation_start=100.)
+                start += length
+
+        results = []
+        for lengths in ((8,), (2, 3, 3)):
+            with mock.patch.object(self.runner.reader, "iter_chunks",
+                                   side_effect=lambda cfg: chunks(lengths)), \
+                 mock.patch.object(self.runner.tod, "cleanTod",
+                                   side_effect=lambda sig, *a, **k: (sig, np.zeros_like(sig, dtype=int))):
+                results.append(self.runner._mapPass(
+                    cfg, state, common_mode=False, weights=np.array([1., 3.])))
+                without_null = self.runner._mapPass(
+                    cfg, state, common_mode=False, weights=np.array([1., 3.]),
+                    compute_nulls=False)
+                self.assertIsNone(without_null["region_null_map"])
+                np.testing.assert_allclose(results[-1]["combined"], without_null["combined"])
+        for result in results:
+            np.testing.assert_allclose(result["region_null_map"], [[-5. / 6.]])
+            np.testing.assert_allclose(result["region_split_weights"], [[[12.]], [[12.]]])
+            self.assertEqual(result["region_sample_counts"], [3, 3])
+            self.assertEqual(result["region_origin"], 100.)
+            self.assertIsNone(result["null_map"])
+        np.testing.assert_allclose(results[0]["combined"], results[1]["combined"])
+
+    def test_time_region_null_rejects_bad_intervals_and_empty_selection(self):
+        bad_regions = [
+            [], [[[0, 1]]], [[], [[2, 3]]],
+            [[[0, 1]], [[.5, 2]]], [[[0, 2], [1, 3]], [[4, 5]]],
+            [[[0, 0]], [[2, 3]]], [[[-1, 0]], [[2, 3]]],
+            [[[0, float("nan")]], [[2, 3]]], [[[False, 1]], [[2, 3]]],
+        ]
+        for regions in bad_regions:
+            with self.subTest(regions=regions), self.assertRaisesRegex(ValueError, "time_region_null"):
+                self.runner._timeRegionIntervals({"time_region_null": regions})
+        state = {"nx": 1, "ny": 1, "keep_idx": np.arange(2),
+                 "det_offsets_kept": np.zeros(2), "det_noise": np.ones(2),
+                 "ra_edges": np.array([0., 1.]), "dec_edges": np.array([0., 1.])}
+        cfg = {"pipeline": {"compute_time_null": False, "compute_detsplit_null": False,
+                            "time_region_null": [[[0, 1]], [[10, 11]]]}}
+        chunk = self.runner.reader.Chunk(
+            kids=["a", "b"], signal=np.ones((2, 2)), common_mode=None,
+            ra=np.full((2, 2), .5), dec=np.full((2, 2), .5),
+            ra_bore=np.full(2, .5), dec_bore=np.full(2, .5),
+            t_start=0., t_stop=2., sample_rate=1., chunk_index=0,
+            flags=np.zeros((2, 2), dtype=int), sample_times=np.arange(2.),
+            observation_start=0.)
+        with mock.patch.object(self.runner.reader, "iter_chunks", return_value=iter([chunk])), \
+             self.assertRaisesRegex(ValueError, "must each select samples"):
+            self.runner._mapPass(cfg, state, common_mode=False)
+
+    def test_time_region_null_subsecond_boundaries_at_unix_epoch(self):
+        state = {"nx": 1, "ny": 1, "keep_idx": np.arange(2),
+                 "det_offsets_kept": np.zeros(2), "det_noise": np.ones(2),
+                 "ra_edges": np.array([0., 1.]), "dec_edges": np.array([0., 1.])}
+        cfg = {"pipeline": {"compute_time_null": False, "compute_detsplit_null": False,
+                            "time_region_null": [[[.1, .3]], [[.3, .5]]]}}
+        origin = 1_700_000_000.
+        chunk = self.runner.reader.Chunk(
+            kids=["a", "b"], signal=np.repeat(np.arange(6.)[:, None], 2, axis=1),
+            common_mode=None, ra=np.full((6, 2), .5), dec=np.full((6, 2), .5),
+            ra_bore=np.full(6, .5), dec_bore=np.full(6, .5),
+            t_start=origin, t_stop=origin + .6, sample_rate=10., chunk_index=0,
+            flags=np.zeros((6, 2), dtype=int),
+            sample_times=origin + np.arange(6) / 10, observation_start=origin)
+        with mock.patch.object(self.runner.reader, "iter_chunks", return_value=iter([chunk])):
+            result = self.runner._mapPass(cfg, state, common_mode=False)
+        self.assertEqual(result["region_sample_counts"], [2, 2])
+        np.testing.assert_allclose(result["region_null_map"], [[-1.]])
+
+    def test_time_region_null_warns_about_poor_sky_overlap(self):
+        state = {"nx": 3, "ny": 1, "keep_idx": np.arange(2),
+                 "det_offsets_kept": np.zeros(2), "det_noise": np.ones(2),
+                 "ra_edges": np.arange(4, dtype=float), "dec_edges": np.array([0., 1.])}
+        cfg = {"pipeline": {"compute_time_null": False, "compute_detsplit_null": False,
+                            "time_region_null": [[[0, 3]], [[3, 4]]]}}
+        chunk = self.runner.reader.Chunk(
+            kids=["a", "b"], signal=np.ones((4, 2)), common_mode=None,
+            ra=np.repeat(np.array([[.5], [1.5], [2.5], [.5]]), 2, axis=1),
+            dec=np.full((4, 2), .5), ra_bore=np.full(4, .5), dec_bore=np.full(4, .5),
+            t_start=0., t_stop=4., sample_rate=1., chunk_index=0,
+            flags=np.zeros((4, 2), dtype=int), sample_times=np.arange(4.),
+            observation_start=0.)
+        with mock.patch.object(self.runner.reader, "iter_chunks", return_value=iter([chunk])), \
+             self.assertLogs("ccat_mapmaker", level="WARNING") as logs:
+            result = self.runner._mapPass(cfg, state, common_mode=False)
+        np.testing.assert_allclose(result["region_null_map"], [[0., np.nan, np.nan]], equal_nan=True)
+        self.assertIn("poor overlap", logs.output[0])
+
     def test_psd_comparison_uses_matched_clean_segments(self):
         sample_rate = 128.
         t = np.arange(4096) / sample_rate
@@ -1026,13 +1166,18 @@ class RunDiagnosticsTests(unittest.TestCase):
                 text = config.read_text().replace("n_iterations = 1", f"n_iterations = {iterations}")
                 text = text.replace("compute_time_null = false", "compute_time_null = true")
                 text = text.replace("compute_detsplit_null = false", "compute_detsplit_null = true")
+                text = text.replace("compute_time_null = true", (
+                    "compute_time_null = true\n"
+                    "time_region_null = [[[1.0, 2.0]], [[3.0, 4.0]]]"
+                ))
                 config.write_text(text)
 
                 def two_chunks(files, *args, **kwargs):
                     for chunk in self.fake_chunks(files, *args, **kwargs):
                         yield chunk
                         yield replace(chunk, signal=chunk.signal * 2, chunk_index=1,
-                                      t_start=chunk.t_stop, t_stop=2 * chunk.t_stop)
+                                      t_start=chunk.t_stop, t_stop=2 * chunk.t_stop,
+                                      sample_times=chunk.sample_times + chunk.t_stop)
 
                 calls = []
                 original = self.runner._mapPass
@@ -1050,18 +1195,26 @@ class RunDiagnosticsTests(unittest.TestCase):
                 metadata = json.loads((run / "metadata.json").read_text())
                 self.assertEqual([enabled for enabled, _ in calls], [False] * iterations + [True])
                 for filename, key in (("null.npy", "null_map"),
-                                      ("detsplit_null.npy", "detsplit_null_map")):
+                                      ("detsplit_null.npy", "detsplit_null_map"),
+                                      ("time_region_null.npy", "region_null_map")):
                     actual = np.load(run / filename)
                     self.assertGreater(np.isfinite(actual).sum(), 0)
                     np.testing.assert_allclose(actual, calls[-1][1][key], equal_nan=True)
                 np.testing.assert_allclose(
                     np.load(run / "time_split_weight_0.npy"),
                     calls[-1][1]["time_split_weights"][0])
-                for kind in ("time", "detector"):
+                np.testing.assert_allclose(
+                    np.load(run / "time_region_split_weight_1.npy"),
+                    calls[-1][1]["region_split_weights"][1])
+                for kind in ("time", "detector", "time_region"):
                     self.assertEqual(metadata["null_products"][kind]["stage"], f"it_{iterations}")
                     self.assertGreater(metadata["null_products"][kind]["overlap_finite_pixels"], 0)
                 groups = metadata["null_products"]["detector"]["groups"]
                 self.assertEqual(sorted(len(group) for group in groups), [1, 1])
+                region = metadata["null_products"]["time_region"]
+                self.assertEqual(region["intervals_s"], [[[1., 2.]], [[3., 4.]]])
+                self.assertEqual(region["selected_samples"], [20, 20])
+                self.assertEqual(region["reference_unix_s"], 0.)
 
 
 if __name__ == "__main__":

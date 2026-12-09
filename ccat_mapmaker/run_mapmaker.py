@@ -174,6 +174,7 @@ def _effectiveSettings(cfg):
         "chunk_memory_gb": 0.0, "prefetch_chunks": False, "auto_exclude_threshold": 5.0,
         "wnf_exclude_sigma": 3.0, "weight_cap_factor": 5.0,
         "compute_time_null": True, "compute_detsplit_null": True,
+        "time_region_null": None,
         "exclude_detectors": [], "exclude_detector_indices": [],
     }.items():
         pipe.setdefault(key, value)
@@ -644,6 +645,31 @@ def _prepPass(cfg: dict):
 
 # ============================================================================ #
 # _mapPass
+def _timeRegionIntervals(pipe_cfg):
+    regions = pipe_cfg.get("time_region_null")
+    if regions is None:
+        return None
+    if not isinstance(regions, list) or len(regions) != 2:
+        raise ValueError("pipeline.time_region_null must contain two lists of intervals")
+    intervals = []
+    for group in regions:
+        if not isinstance(group, list) or not group:
+            raise ValueError("Each time_region_null half must contain at least one interval")
+        for interval in group:
+            if not isinstance(interval, list) or len(interval) != 2:
+                raise ValueError("Each time_region_null interval must be [start, stop]")
+            start, stop = interval
+            if (any(isinstance(x, bool) or not isinstance(x, (int, float))
+                    or not math.isfinite(x) for x in interval)
+                    or start < 0 or start >= stop):
+                raise ValueError("time_region_null intervals require finite 0 <= start < stop")
+            intervals.append((start, stop))
+    intervals.sort()
+    if any(right[0] < left[1] for left, right in zip(intervals, intervals[1:])):
+        raise ValueError("time_region_null intervals must not overlap")
+    return regions
+
+
 def _mapPass(
     cfgs: dict,
     state_1: dict,
@@ -658,6 +684,8 @@ def _mapPass(
     pipe_cfg = cfgs['pipeline']
     compute_time_null = compute_nulls and pipe_cfg.get("compute_time_null", True)
     compute_detsplit_null = compute_nulls and pipe_cfg.get("compute_detsplit_null", True)
+    region_intervals = _timeRegionIntervals(pipe_cfg)
+    compute_region_null = compute_nulls and region_intervals is not None
     boresight_only = False
     nx, ny = state_1['nx'], state_1['ny']
 
@@ -683,6 +711,10 @@ def _mapPass(
     null_hits = zerosMapList() if compute_time_null else None
     detsplit_data = zerosMapList() if compute_detsplit_null else None
     detsplit_hits = zerosMapList() if compute_detsplit_null else None
+    region_data = zerosMapList() if compute_region_null else None
+    region_hits = zerosMapList() if compute_region_null else None
+    region_counts = [0, 0] if compute_region_null else None
+    region_origin = None
     det_half = None
     if compute_detsplit_null:
         if n_dets_kept < 2:
@@ -705,6 +737,20 @@ def _mapPass(
         stats["chunk_samples"].append(int(chunk.signal.shape[0]))
 
         _printLoadingBar(i + 1, cfgs.get('total_chunks'), length=40)
+
+        if compute_region_null:
+            if chunk.sample_times is None or chunk.observation_start is None:
+                raise ValueError("time_region_null requires sample times and the input observation start")
+            if region_origin is None:
+                region_origin = chunk.observation_start
+            region_masks = [
+                np.logical_or.reduce([(chunk.sample_times >= region_origin + start)
+                                      & (chunk.sample_times < region_origin + stop)
+                                      for start, stop in group])
+                for group in region_intervals
+            ]
+            for half in (0, 1):
+                region_counts[half] += int(np.count_nonzero(region_masks[half]))
 
         # Skip chunks where all detector data is flagged out
         if np.all(chunk.flags != 0):
@@ -803,8 +849,20 @@ def _mapPass(
                     weights=w_half)
                 detsplit_data[dhalf] += d_ds
                 detsplit_hits[dhalf] += h_ds
+        if compute_region_null:
+            for half, mask in enumerate(region_masks):
+                if mask.any():
+                    d_region, h_region, _ = map.binChunk(
+                        sig[mask], clean_flag_mask[mask], ra[mask], dec[mask],
+                        state_1["ra_edges"], state_1["dec_edges"], weights=weights)
+                    region_data[half] += d_region
+                    region_hits[half] += h_region
 
     _printLoadingBar(clear=True)
+
+    if compute_region_null and 0 in region_counts:
+        raise ValueError(
+            f"time_region_null halves must each select samples; selected {region_counts}")
 
     # 
     map.requireMapCoverage(total_hits, state_1["ra_edges"], state_1["dec_edges"])
@@ -822,14 +880,22 @@ def _mapPass(
             return (a - b) / 2.0
         null_map = compute_null(null_hits, null_data) if compute_time_null else None
         detsplit_null_map = compute_null(detsplit_hits, detsplit_data) if compute_detsplit_null else None
+        region_null_map = compute_null(region_hits, region_data) if compute_region_null else None
 
         naive = None
         if also_naive:
             naive = np.where(naive_hits>0, naive_data/naive_hits, np.nan)
 
-    for label, null in (("time", null_map), ("detector", detsplit_null_map)):
+    for label, null in (("time", null_map), ("detector", detsplit_null_map),
+                        ("time region", region_null_map)):
         if null is not None and not np.isfinite(null).any():
             LOGGER.warning("%s null has no finite overlap between split maps", label)
+    if region_null_map is not None:
+        overlap = np.count_nonzero(np.isfinite(region_null_map))
+        covered = [np.count_nonzero(h > 0) for h in region_hits]
+        if overlap and any(overlap < 0.5 * count for count in covered):
+            LOGGER.warning("time region null has poor overlap: %d pixels overlap, split coverage %s",
+                           overlap, covered)
 
     return {
         'combined': combined,
@@ -839,8 +905,13 @@ def _mapPass(
         'processing_stats': stats,
         'null_map': null_map,
         'detsplit_null_map': detsplit_null_map,
+        'region_null_map': region_null_map,
         'time_split_weights': null_hits,
         'detector_split_weights': detsplit_hits,
+        'region_split_weights': region_hits,
+        'region_intervals': region_intervals if compute_region_null else None,
+        'region_sample_counts': region_counts,
+        'region_origin': region_origin,
         'detector_split_assignment': det_half,
         'psd_comparison': psd.result() if psd is not None else None,
         'n_dets': n_dets,
@@ -1051,8 +1122,13 @@ def _makeMaps(cfg: dict, state_1: dict) -> dict:
         "noise_map": s_sp['noise_map'],
         "null_map": s_sp['null_map'],
         "detsplit_null_map": s_sp['detsplit_null_map'],
+        "region_null_map": s_sp["region_null_map"],
         "time_split_weights": s_sp["time_split_weights"],
         "detector_split_weights": s_sp["detector_split_weights"],
+        "region_split_weights": s_sp["region_split_weights"],
+        "region_intervals": s_sp["region_intervals"],
+        "region_sample_counts": s_sp["region_sample_counts"],
+        "region_origin": s_sp["region_origin"],
         "detector_split_assignment": s_sp["detector_split_assignment"],
         "psd_comparison": s_sp["psd_comparison"],
         "sr": s_sp['sample_rate'],
@@ -1113,8 +1189,13 @@ def _makeIterativeMaps(
         'noise_map': final_result['noise_map'],
         'null_map': final_result['null_map'],
         'detsplit_null_map': final_result['detsplit_null_map'],
+        'region_null_map': final_result['region_null_map'],
         'time_split_weights': final_result['time_split_weights'],
         'detector_split_weights': final_result['detector_split_weights'],
+        'region_split_weights': final_result['region_split_weights'],
+        'region_intervals': final_result['region_intervals'],
+        'region_sample_counts': final_result['region_sample_counts'],
+        'region_origin': final_result['region_origin'],
         'detector_split_assignment': final_result['detector_split_assignment'],
         'psd_comparison': final_result['psd_comparison'],
     }
@@ -1217,7 +1298,8 @@ def _nullMetadata(state_1, state_3):
     products = {}
     for label, map_key, weight_key in (
             ("time", "null_map", "time_split_weights"),
-            ("detector", "detsplit_null_map", "detector_split_weights")):
+            ("detector", "detsplit_null_map", "detector_split_weights"),
+            ("time_region", "region_null_map", "region_split_weights")):
         null = state_3[map_key]
         if null is None:
             continue
@@ -1239,6 +1321,14 @@ def _nullMetadata(state_1, state_3):
             [name for name, half in zip(state_1["kids_kept"], assignment) if half == i]
             for i in (0, 1)
         ]
+    if "time_region" in products:
+        products["time_region"].update({
+            "split": "user-selected time intervals",
+            "intervals_s": state_3["region_intervals"],
+            "interval_semantics": "[start, stop), seconds from first input sample",
+            "reference_unix_s": state_3["region_origin"],
+            "selected_samples": state_3["region_sample_counts"],
+        })
     return products
 
 
@@ -1315,6 +1405,8 @@ def _saveOutputs(
         out_dir, cfg["output"], detsplit_null=state_3["detsplit_null_map"],
         time_split_weights=state_3["time_split_weights"],
         detector_split_weights=state_3["detector_split_weights"],
+        region_null=state_3["region_null_map"],
+        region_split_weights=state_3["region_split_weights"],
     )
 
     print(" | Saved maps")

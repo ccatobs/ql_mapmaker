@@ -94,6 +94,20 @@ class NullPlotTests(unittest.TestCase):
                 vmin=scale[0], vmax=scale[1])
             self.assertTrue(path.is_file())
 
+    def test_time_region_null_outputs(self):
+        image = np.array([[1., np.nan], [0., -1.]])
+        weights = [np.ones((2, 2)), np.full((2, 2), 2.)]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir)
+            output.saveMaps(
+                image, [("it_0", image)], weights[0], image, None,
+                np.arange(3), np.arange(3), path,
+                {"save_numpy": True, "save_png": True},
+                region_null=image, region_split_weights=weights)
+            np.testing.assert_allclose(np.load(path / "time_region_null.npy"), image)
+            np.testing.assert_allclose(np.load(path / "time_region_split_weight_1.npy"), weights[1])
+            self.assertTrue((path / "time_region_null.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

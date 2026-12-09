@@ -161,6 +161,8 @@ def saveMaps(
         detsplit_null: np.ndarray = None,
         time_split_weights: Optional[list[np.ndarray]] = None,
         detector_split_weights: Optional[list[np.ndarray]] = None,
+        region_null: np.ndarray = None,
+        region_split_weights: Optional[list[np.ndarray]] = None,
         ):
     """Save naive map, CM iteration maps, hits, noise, and null to disk.
 
@@ -177,12 +179,15 @@ def saveMaps(
 
     if detsplit_null is not None:
         all_maps.append(("detsplit_null", detsplit_null))
+    if region_null is not None:
+        all_maps.append(("time_region_null", region_null))
 
     if out_cfg.get("save_numpy", True):
         for label, m in all_maps:
             np.save(output_dir / f"{label}.npy", m)
         for label, split_weights in (("time", time_split_weights),
-                                     ("detector", detector_split_weights)):
+                                     ("detector", detector_split_weights),
+                                     ("time_region", region_split_weights)):
             if split_weights is not None:
                 for i, weights in enumerate(split_weights):
                     np.save(output_dir / f"{label}_split_weight_{i}.npy", weights)
@@ -218,6 +223,14 @@ def saveMaps(
                 filepath=output_dir / "detsplit_null.png",
                 title="Null Map (random detector-split half-difference)",
                 cmap=CMAP_NULL, vmin=ds_vmin, vmax=ds_vmax,
+                cbar_label="Signal")
+        if region_null is not None:
+            region_vmin, region_vmax = _global_scale([("time_region_null", region_null)])
+            _plot_map(
+                region_null, ra_edges, dec_edges,
+                filepath=output_dir / "time_region_null.png",
+                title="Null Map (time-region half-difference)",
+                cmap=CMAP_NULL, vmin=region_vmin, vmax=region_vmax,
                 cbar_label="Signal")
         _plot_map(
             hits, ra_edges, dec_edges,
